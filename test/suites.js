@@ -2,7 +2,8 @@
 
 import { F64Compute } from "../f64_compute.js";
 import { literal, loadF64 } from "../f64.js";
-import { fma, sumOfProducts } from "./cases.js";
+import { fma, roundExact, sumOfProducts } from "./cases.js";
+import { decompose } from "../tools/hp.js";
 
 const same = (x, y) => Object.is(x, y);
 const close = (x, y, tolerance) => same(x, y) || Math.abs(x - y) <= tolerance;
@@ -238,6 +239,32 @@ const compareArrays = (check, label, actual, expected, tolerance = 0) => {
   }
 };
 
+/** Row-major matrix product with a chain of fma for each element. */
+const chainProduct = (a, b, rows, inner, columns) => Float64Array.from({ length: rows * columns }, (_, i) => {
+  let sum = 0;
+  for (let k = 0; k < inner; k++) sum = fma(a[Math.floor(i / columns) * inner + k], b[k * columns + (i % columns)], sum);
+  return sum;
+});
+
+/** Exact elements sum * 2^exponent of a matrix product, and the sums of the |products|. */
+function exactProduct(a, b, rows, inner, columns) {
+  const integers = (x) => {
+    const parts = Array.from(x, decompose);
+    const low = Math.min(...parts.filter(([m]) => m).map(([, e]) => e), 1100);
+    return [parts.map(([m, e]) => (m ? m << BigInt(e - low) : 0n)), low];
+  };
+  const [[x, lowX], [y, lowY]] = [integers(a), integers(b)];
+  return Array.from({ length: rows * columns }, (_, i) => {
+    let [sum, magnitude] = [0n, 0n];
+    for (let k = 0; k < inner; k++) {
+      const product = x[Math.floor(i / columns) * inner + k] * y[k * columns + (i % columns)];
+      sum += product;
+      magnitude += product < 0n ? -product : product;
+    }
+    return { sum, magnitude, exponent: lowX + lowY };
+  });
+}
+
 export const suites = [
   {
     name: "whole library compiles",
@@ -274,6 +301,10 @@ export const suites = [
         "  var x = a[i].y; x += 1; loop { x *= 2.0; continuing { break if x > 9.0; } }\n  return x;\n}\n";
       const compiled = library.compile(plain);
       check(compiled.startsWith(plain), () => `Changed code without f64:\n${compiled}`);
+      // Firefox needs a single name for each array type.
+      const arrays = library.compile("const N = 3;\nalias A = array<f64, 3>;\nfn f(x: f64) -> array<f64, N> {\n" +
+        "  let m = array<vec2<f64>, 3>(); let k = array(vec2(x), vec2(x));\n  return array(x, 1, array<f64, 3u>()[0]);\n}");
+      check(!/^(?!alias F64).*\barray\b/m.test(arrays.replace(/\/\/.*/g, "")), () => `Unnamed array type:\n${arrays}`);
       check(literal(1.5) === "vec2<u32>(0x00000000u, 0x3ff80000u)", () => literal(1.5));
     },
   },
@@ -294,6 +325,24 @@ export const suites = [
       }
     },
   },
+  {
+    name: "compute.create",
+    run: async ({ check }) => {
+      // Also when only the "compatibility" subset is available.
+      const original = navigator.gpu.requestAdapter;
+      const works = async (label) => {
+        const gpu = await F64Compute.create();
+        const sum = await gpu.sum(await gpu.map("sqrt(f64(i))", {}, { length: 5 }));
+        check(close(sum, 1 + Math.SQRT2 + Math.sqrt(3) + 2, 1e-15), () => `${label}: ${sum}`);
+        gpu.device.destroy();
+      };
+      await works("default");
+      if (!await navigator.gpu.requestAdapter({ featureLevel: "compatibility" })) return;
+      navigator.gpu.requestAdapter = (options) =>
+        (options?.featureLevel === "compatibility" ? original.call(navigator.gpu, options) : Promise.resolve(null));
+      try { await works("compatibility"); } finally { delete navigator.gpu.requestAdapter; }
+    },
+  },
   withCompute("map", async ({ gpu, random, check }) => {
     for (const n of sizes) {
       const [x, y] = [randomArray(random, n), randomArray(random, n)];
@@ -302,6 +351,33 @@ export const suites = [
       compareArrays(check, `map ${n}`, await r.read(), x.map((v, i) => v * 0.1 + y[i] / (2 + y[i]) + i));
       [gx, gy, r].forEach((a) => a.destroy());
     }
+  }),
+  withCompute("transfer", async ({ gpu, random, check }) => {
+    // Small and large writes, more at once than are kept, and in changing sizes.
+    for (const sizes of [[1, 1000], [2 ** 17, 2 ** 18 + 3, 2 ** 17 + 1], [2 ** 20, 2 ** 17], [2 ** 24, 2 ** 24, 2 ** 23]]) {
+      const data = sizes.map((n) => {
+        const x = new Float64Array(n + 2);
+        for (let i = 0; i < x.length; i += Math.max(1, n >> 12)) x[i] = uniform(random);
+        return x.subarray(1, n + 1); // a view that does not start at the buffer's start
+      });
+      for (let round = 0; round < 2; round++) {
+        const arrays = data.map((x) => gpu.array(x));
+        data.forEach((x) => x.reverse());
+        arrays.forEach((a, k) => { if (k % 2) a.write(data[k]); });
+        for (const [k, a] of arrays.entries()) {
+          if (k % 2 === 0) data[k].reverse();
+          const target = new Float64Array(data[k].length).fill(7);
+          const [read, into] = [await a.read(), await a.readInto(target)];
+          check(into === target, () => "readInto returned another array");
+          for (const actual of [read, into]) {
+            check(actual.length === data[k].length && data[k].every((v, i) => same(v, actual[i])), () => `${data[k].length} values differ`);
+          }
+          a.destroy();
+        }
+      }
+    }
+    const [part] = await gpu.array([1, 2, 3]).read(1);
+    check(part === 1, () => `partial read: ${part}`);
   }),
   withCompute("reductions", async ({ gpu, random, check }) => {
     for (const n of [0, ...sizes, 2 ** 20 + 1]) {
@@ -343,16 +419,74 @@ export const suites = [
     }
   }),
   withCompute("matmul", async ({ gpu, random, check }) => {
-    for (const [rows, inner, columns] of [[1, 1, 1], [3, 5, 2], [17, 9, 1], [64, 100, 33]]) {
+    // Short sums are chains of fma, as on the CPU.
+    for (const [rows, inner, columns] of [[1, 1, 1], [3, 5, 2], [17, 9, 1], [2, 0, 3]]) {
       const [a, b] = [randomArray(random, rows * inner), randomArray(random, inner * columns)];
-      const expected = Float64Array.from({ length: rows * columns }, (_, i) => {
-        let sum = 0;
-        for (let k = 0; k < inner; k++) sum = fma(a[Math.floor(i / columns) * inner + k], b[k * columns + (i % columns)], sum);
-        return sum;
-      });
       const r = await gpu.matmul(gpu.array(a), gpu.array(b), { rows, inner, columns });
-      compareArrays(check, `matmul ${rows}x${inner}x${columns}`, await r.read(), expected);
+      compareArrays(check, `matmul ${rows}x${inner}x${columns}`, await r.read(), chainProduct(a, b, rows, inner, columns));
     }
+
+    const scaled = (range) => (x) => x * 2 ** ((random() % (2 * range + 1)) - range);
+    const middle = 2 ** 52 + 12345;
+    const identity = (n) => Float64Array.from({ length: n * n }, (_, i) => (i % (n + 1) ? 0 : 1));
+    const put = (x, values) => { values.forEach((v) => (x[random() % x.length] = v)); return x; };
+    // [name, sizes, a, b, allowed error in units of 2^-53 times the sum of |products|]
+    const cases = [
+      ...[[64, 100, 33], [4, 8, 4], [17, 33, 16], [16, 32, 48], [33, 257, 65]].map((size) => ["random", size, (x) => x, (x) => x, 1]),
+      ["integers", [40, 50, 30], (x) => Math.round(x * 2 ** 20), (x) => Math.round(x * 2 ** 20), 0],
+      ["large integers", [20, 40, 20], (x) => Math.round(x * 2 ** 53), (x) => Math.round(x * 2 ** 53), 0],
+      ["identity * random", [50, 50, 20], identity(50), scaled(3), 0],
+      ["random * identity", [20, 50, 50], scaled(40), identity(50), 0],
+      ["sparse", [40, 60, 40], (x) => (random() % 10 ? 0 : x), (x) => (random() % 10 ? 0 : x), 60],
+      ["small range", [40, 64, 40], scaled(6), scaled(6), 64],
+      ["wide range", [40, 64, 40], scaled(60), scaled(60), 64],
+      ["very wide range", [20, 40, 20], scaled(400), scaled(400), 40],
+      ["subnormal results", [20, 40, 20], (x) => x * 2 ** -530, (x) => x * 2 ** -530, 1],
+      ["subnormal elements", [20, 40, 20], (x) => x * 2 ** -1040, (x) => x * 2 ** 1000, 1],
+      ["overflow", [20, 40, 20], (x) => x * 2 ** 512, (x) => x * 2 ** 510, 1],
+      ["cancellation", [16, 32, 16], (x, i) => (i % 2 ? -1 : 1) * (1 + (i >> 6) / 7), () => 1 / 3, 0],
+      ["zero", [8, 16, 8], () => 0, (x) => x, 0],
+      // Made for the fixed-point representation, see f64_products.js: elements
+      // that are one bit too long for it,
+      ["one bit too long", [16, 16, 8], identity(16), (x, i) => (i < 8 ? 4 : 1 + (2 * i + 1) * 2 ** -52), 0],
+      // that lose nearly one unit if they are not rounded, in a sum that nearly cancels,
+      ["rounding", [8, 512, 8], (x, i) => (i % 512 < 256 ? 1 : -1),
+        (x, i) => (i < 8 ? 0.5 : (1 + (i < 256 * 8 ? 15 * 2 ** -52 : 0)) / 64), 2],
+      // that leave a sum of minus one unit, whose carry runs through all digits,
+      ["smallest sum", [8, 8, 8], (x, i) => [middle - 1, -middle][i % 8] ?? 0, (x, i) => [middle + 1, middle][Math.floor(i / 8)] ?? 0, 0],
+      // and whose digits are as large as possible.
+      ["largest digits", [16, 64, 16], () => 4095 * 2 ** 41 + 8191 * 2 ** 27 + 8191 * 2 ** 13 + 4095, () => 4095 * 2 ** 41 + 8191 * 2 ** 27 + 8191 * 2 ** 13 + 4095, 0],
+      ["most negative digits", [16, 64, 16], () => 2 ** 53 - 2 ** 40 - 2 ** 26 - 2 ** 12, () => 2 ** 53 - 2 ** 40 - 2 ** 26 - 2 ** 12, 0],
+    ];
+    for (const [name, [rows, inner, columns], f, g, allowed] of cases) {
+      const make = (h, n) => (typeof h === "function" ? randomArray(random, n).map(h) : h);
+      const [a, b] = [make(f, rows * inner), make(g, inner * columns)];
+      const r = await gpu.matmul(gpu.array(a), gpu.array(b), { rows, inner, columns });
+      const actual = await r.read();
+      const exact = exactProduct(a, b, rows, inner, columns);
+      exact.forEach(({ sum, magnitude, exponent }, i) => {
+        const expected = roundExact(sum, exponent);
+        let ok = same(actual[i], expected);
+        if (!ok && Number.isFinite(actual[i])) {
+          // |actual - sum| <= half a unit in the last place + allowed * 2^-53 * magnitude
+          const [m, e] = decompose(actual[i]);
+          const low = BigInt(exponent - Math.min(e, exponent) + 60);
+          const difference = (m << BigInt(e - exponent + Number(low))) - (sum << low);
+          const unit = 1n << BigInt(Math.max(e - 1 - exponent + Number(low), 0));
+          ok = (difference < 0n ? -difference : difference) <= unit + ((BigInt(allowed) * magnitude << low) >> 53n);
+        }
+        check(ok, () => `${name} ${rows}x${inner}x${columns}[${i}] = ${actual[i]}, expected ${expected}`);
+      });
+    }
+
+    // Elements that involve NaN or infinity are those of a chain of fma.
+    const [rows, inner, columns] = [30, 40, 25];
+    const a = put(randomArray(random, rows * inner), [NaN, Infinity, -Infinity, Infinity]);
+    const b = put(randomArray(random, inner * columns), [NaN, Infinity, -Infinity, 0]);
+    const actual = await (await gpu.matmul(gpu.array(a), gpu.array(b), { rows, inner, columns })).read();
+    chainProduct(a, b, rows, inner, columns).forEach((expected, i) =>
+      check(Number.isFinite(expected) ? close(actual[i], expected, 1e-13) : same(actual[i], expected),
+        () => `special[${i}] = ${actual[i]}, expected ${expected}`));
   }),
   withCompute("spmv", async ({ gpu, random, check }) => {
     const n = 5000;
@@ -372,20 +506,46 @@ export const suites = [
     compareArrays(check, "spmv", await r.read(), expected);
   }),
   withCompute("solve", async ({ gpu, random, check }) => {
-    for (const [n, columns] of [[1, 1], [2, 1], [3, 4], [50, 1], [130, 3]]) {
+    const solve = async (a, b, options) => (await gpu.solve(gpu.array(a), gpu.array(b), options)).read();
+    const scale = (values, n, f) => values.map((v, i) => v * 2 ** f(i % n));
+    // Sizes around those of blocks (32), and more unknowns or right-hand sides than one dispatch takes.
+    for (const [n, columns] of [[1, 1], [2, 1], [3, 4], [31, 2], [32, 1], [33, 35], [64, 3], [65, 1], [130, 3], [300, 1], [2, 140000]]) {
       const [a, x] = [randomArray(random, n * n), randomArray(random, n * columns)];
       if (n > 1) a[0] = 0; // forces a row exchange
-      const b = x.map((_, i) => {
-        let sum = 0;
-        for (let k = 0; k < n; k++) sum += a[Math.floor(i / columns) * n + k] * x[k * columns + (i % columns)];
-        return sum;
-      });
-      const r = await gpu.solve(gpu.array(a), gpu.array(b), { columns });
-      compareArrays(check, `solve ${n}`, await r.read(), x, 1e-9);
+      const b = chainProduct(a, x, n, n, columns);
+      const actual = await solve(a, b, { columns });
+      // The solution must be exact for a matrix very close to a.
+      const residual = chainProduct(a, actual, n, n, columns).map((v, i) => Math.abs(v - b[i]));
+      const size = chainProduct(a.map(Math.abs), actual.map(Math.abs), n, n, columns);
+      const worst = residual.reduce((m, r, i) => Math.max(m, r / Math.max(...(columns < 100 ? size.filter((_, k) => k % columns === i % columns) : [size[i], size[(i + columns) % size.length]]))), 0);
+      check(actual.length === x.length && worst < 4 * n * 2 ** -53, () => `solve ${n}, ${columns}: residual ${worst}`);
     }
-    let message = "no error";
-    await gpu.solve(gpu.array([1, 2, 2, 4]), gpu.array([1, 1])).catch((e) => (message = e.message));
-    check(message === "Matrix is singular", () => `singular: ${message}`);
+
+    // Rows in reverse order need an exchange at every step.
+    const n = 70;
+    const reversed = Float64Array.from({ length: n * n }, (_, i) => (Math.floor(i / n) + (i % n) === n - 1 ? 2 ** ((i % 7) - 3) : 0));
+    const known = randomArray(random, n);
+    compareArrays(check, "permutation", await solve(reversed, chainProduct(reversed, known, n, n, 1)), known);
+
+    // Columns of very different size only scale the solution.
+    const a = randomArray(random, n * n);
+    const b = randomArray(random, n);
+    const factor = (column) => ((column * 37) % 101) - 50;
+    const plain = await solve(a, b);
+    const scaled = scale(await solve(scale(a, n, factor), b), n, factor);
+    const largest = Math.max(...plain.map(Math.abs));
+    compareArrays(check, "scaled columns", scaled, plain, 1e-10 * largest);
+
+    for (const [name, matrix, size] of [
+      ["2 x 2", [1, 2, 2, 4], 2],
+      ["zero column", a.map((v, i) => (i % n === 45 ? 0 : v)), n],
+    ]) {
+      let message = "no error";
+      await solve(matrix, randomArray(random, size)).catch((e) => (message = e.message));
+      check(message === "Matrix is singular", () => `${name}: ${message}`);
+    }
+    const nan = await solve(a.map((v, i) => (i === 40 * n + 50 ? NaN : v)), b);
+    check(nan.every(Number.isNaN), () => "NaN in the matrix must reach the solution");
   }),
   withCompute("fft", async ({ gpu, random, check }) => {
     for (const n of [1, 2, 4, 8, 64, 256]) {

@@ -10,16 +10,81 @@
 // call destroy() on arrays that are no longer needed.
 
 import { loadF64 } from "./f64.js";
+import { linesShader, MAX_INNER, productShader, TILE_COLUMNS } from "./f64_products.js";
+import { BLOCK, GROUP_ROWS, joinShader, resultShader, solveShaders, subtractProductShader } from "./f64_solve.js";
 
-async function readBuffer(device, buffer, size) {
-  const staging = device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+/**
+ * Buffers for copies between CPU and GPU. Making and first touching one takes
+ * longer than the copy itself, so they are used again.
+ */
+class StagingPool {
+  static #pools = { read: new WeakMap(), write: new WeakMap() };
+  #free = []; // oldest first
+
+  /** The pool of a device; kind is "read" or "write". */
+  static of(device, kind) {
+    const pools = StagingPool.#pools[kind];
+    if (!pools.has(device)) pools.set(device, new StagingPool());
+    return pools.get(device);
+  }
+
+  /** A free buffer of a suitable size, or a new one from create(size). */
+  take(bytes, create) {
+    const size = Math.max(bytes, 4096);
+    const fits = this.#free.filter((b) => b.size >= size && b.size <= 8 * size);
+    if (!fits.length) return create(size);
+    const best = fits.reduce((a, b) => (b.size < a.size ? b : a));
+    this.#free.splice(this.#free.indexOf(best), 1);
+    return best;
+  }
+
+  give(buffer) {
+    this.#free.push(buffer);
+    while (this.#free.reduce((sum, b) => sum + b.size, 0) > KEPT_STAGING_BYTES) this.#free.shift().destroy();
+  }
+}
+
+const KEPT_STAGING_BYTES = 2 ** 28; // for each pool
+
+/** Passes the first `size` bytes of a buffer to `use`, and returns its result. */
+async function readBuffer(device, buffer, size, use = (bytes) => bytes.slice(0)) {
+  const pool = StagingPool.of(device, "read");
+  const staging = pool.take(size, (size) =>
+    device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST }));
   const encoder = device.createCommandEncoder();
   encoder.copyBufferToBuffer(buffer, 0, staging, 0, size);
   device.queue.submit([encoder.finish()]);
-  await staging.mapAsync(GPUMapMode.READ);
-  const result = staging.getMappedRange().slice(0);
-  staging.destroy();
+  // Firefox looks for finished work only every 100 ms, or when more is submitted.
+  const nudge = setInterval(() => device.queue.submit([]), 1);
+  try {
+    await staging.mapAsync(GPUMapMode.READ, 0, size);
+  } finally {
+    clearInterval(nudge);
+  }
+  const result = use(staging.getMappedRange(0, size));
+  staging.unmap();
+  pool.give(staging);
   return result;
+}
+
+function writeBuffer(device, buffer, data) {
+  const { byteLength } = data;
+  if (byteLength < 2 ** 20) {
+    device.queue.writeBuffer(buffer, 0, data);
+    return;
+  }
+  // Free buffers of this pool are mapped, so that this function need not wait.
+  const pool = StagingPool.of(device, "write");
+  const staging = pool.take(byteLength, (size) => device.createBuffer({
+    size, usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, mappedAtCreation: true,
+  }));
+  new Float64Array(staging.getMappedRange(0, byteLength)).set(data);
+  staging.unmap();
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(staging, 0, buffer, 0, byteLength);
+  device.queue.submit([encoder.finish()]);
+  // Resolves when the copy is done. Fails only if the device is lost.
+  staging.mapAsync(GPUMapMode.WRITE).then(() => pool.give(staging), () => {});
 }
 
 /** A buffer of `length` f64 values. */
@@ -34,13 +99,21 @@ export class F64Array {
   }
 
   write(data) {
-    this.device.queue.writeBuffer(this.buffer, 0, Float64Array.from(data));
+    writeBuffer(this.device, this.buffer, data instanceof Float64Array ? data : Float64Array.from(data));
     return this;
   }
 
   /** Copies the first `length` values back to the CPU. */
   async read(length = this.length) {
     return new Float64Array(length === 0 ? 0 : await readBuffer(this.device, this.buffer, length * 8));
+  }
+
+  /** Fills an existing Float64Array, which is faster than making a new one. */
+  async readInto(target) {
+    if (target.length) {
+      await readBuffer(this.device, this.buffer, target.length * 8, (bytes) => target.set(new Float64Array(bytes)));
+    }
+    return target;
   }
 
   destroy() {
@@ -70,7 +143,9 @@ export class F64Compute {
   /** Uses `device`, or requests one with the largest buffers the GPU allows. */
   static async create({ device, powerPreference = "high-performance" } = {}) {
     if (!device) {
-      const adapter = await navigator.gpu?.requestAdapter({ powerPreference });
+      // Older GPUs may only offer the "compatibility" subset, which is enough.
+      const adapter = await navigator.gpu?.requestAdapter({ powerPreference })
+        ?? await navigator.gpu?.requestAdapter({ powerPreference, featureLevel: "compatibility" });
       if (!adapter) throw new Error("WebGPU is not available");
       const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
       device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
@@ -89,11 +164,14 @@ export class F64Compute {
     return new F64Array(this.device, data.length).write(data);
   }
 
-  /** Pipeline for a shader in the f64 dialect. Cached by source. */
-  pipeline(code) {
+  /**
+   * Pipeline for a shader in the f64 dialect, or, if `plain`, for WGSL that calls
+   * the library itself. Cached by source.
+   */
+  pipeline(code, { plain = false } = {}) {
     let pipeline = this.#pipelines.get(code);
     if (!pipeline) {
-      pipeline = this.#createPipeline(code);
+      pipeline = this.#createPipeline(plain ? this.library.link(code) : this.library.compile(code));
       this.#pipelines.set(code, pipeline);
       pipeline.catch(() => this.#pipelines.delete(code));
     }
@@ -101,7 +179,7 @@ export class F64Compute {
   }
 
   async #createPipeline(code) {
-    const module = this.device.createShaderModule({ code: this.library.compile(code) });
+    const module = this.device.createShaderModule({ code });
     const { messages } = await module.getCompilationInfo();
     const errors = messages.filter((m) => m.type === "error");
     if (errors.length) {
@@ -110,10 +188,11 @@ export class F64Compute {
     return this.device.createComputePipelineAsync({ layout: "auto", compute: { module } });
   }
 
+  /** Bind group of resources for bindings 0, 1, ...; null for those not used. */
   #bind(pipeline, resources) {
     return this.device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: resources.map((r, binding) => ({ binding, resource: { buffer: r.buffer ?? r } })),
+      entries: resources.flatMap((r, binding) => (r ? [{ binding, resource: { buffer: r.buffer ?? r } }] : [])),
     });
   }
 
@@ -121,6 +200,11 @@ export class F64Compute {
     const data = new Uint32Array(Math.ceil(values.length / 4) * 4);
     data.set(values);
     return this.#buffer(data, GPUBufferUsage.UNIFORM);
+  }
+
+  /** Uninitialized (zero) storage for `length` u32 values. */
+  #words(length) {
+    return this.device.createBuffer({ size: length * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   }
 
   #buffer(data, usage) {
@@ -255,7 +339,7 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
   async cumsum(x) {
     const result = this.array(x.length);
     if (x.length === 0) return result;
-    const blocks = Math.ceil(x.length / 256);
+    const blocks = Math.ceil(x.length / 128);
     const totals = this.array(blocks);
     const uniform = this.#uniform(x.length);
     await this.run(`
@@ -263,21 +347,21 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
 @group(0) @binding(1) var<storage, read> x: array<f64>;
 @group(0) @binding(2) var<storage, read_write> result: array<f64>;
 @group(0) @binding(3) var<storage, read_write> totals: array<f64>;
-var<workgroup> values: array<f64, 256>;
-@compute @workgroup_size(256)
+var<workgroup> values: array<f64, 128>;
+@compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>,
         @builtin(local_invocation_index) local: u32) {
   let index = group.x + group.y * groups.x;
-  let i = index * 256u + local;
+  let i = index * 128u + local;
   if (i < length.x) { values[local] = x[i]; } else { values[local] = 0.0; }
   // Sklansky's scan: the upper half of each span adds the end of the lower half.
-  for (var half = 1u; half < 256u; half *= 2u) {
+  for (var half = 1u; half < 128u; half *= 2u) {
     workgroupBarrier();
     if ((local & half) != 0u) { values[local] += values[(local | (half - 1u)) ^ half]; }
   }
   workgroupBarrier();
   if (i < length.x) { result[i] = values[local]; }
-  if (local == 255u && index * 256u < length.x) { totals[index] = values[255]; }
+  if (local == 127u && index * 128u < length.x) { totals[index] = values[127]; }
 }`, [uniform, x, result, totals], this.#spread(blocks));
     if (blocks > 1) {
       const offsets = await this.cumsum(totals);
@@ -287,9 +371,9 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(num_workgroups) groups
 @group(0) @binding(2) var<storage, read> offsets: array<f64>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
-  let i = 256u + id.x + id.y * groups.x * 64u;
-  if (i < length.x) { result[i] += offsets[i / 256u - 1u]; }
-}`, [uniform, result, offsets], this.#spread(Math.ceil((x.length - 256) / 64)));
+  let i = 128u + id.x + id.y * groups.x * 64u;
+  if (i < length.x) { result[i] += offsets[i / 128u - 1u]; }
+}`, [uniform, result, offsets], this.#spread(Math.ceil((x.length - 128) / 64)));
       offsets.destroy();
     }
     uniform.destroy();
@@ -396,11 +480,72 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
 
   // --- Linear algebra -------------------------------------------------------
 
-  /** a (rows x inner) times b (inner x columns). columns = 1 gives a vector. */
+  /**
+   * a (rows x inner) times b (inner x columns). columns = 1 gives a vector.
+   * Large products are computed in fixed point, see f64_products.js.
+   */
   async matmul(a, b, { rows, inner, columns = 1 }) {
     check(a.length === rows * inner, `a has ${a.length} elements, expected ${rows} x ${inner}`);
     check(b.length === inner * columns, `b has ${b.length} elements, expected ${inner} x ${columns}`);
     const result = this.array(rows * columns);
+    if (rows < 4 || columns < 4 || inner < 8 || inner > MAX_INNER) {
+      await this.#multiplyDirectly(a, b, result, rows, inner, columns);
+      return result;
+    }
+    const [lines, product] = await Promise.all([
+      this.pipeline(linesShader, { plain: true }),
+      this.pipeline(productShader(this.#tileRows, `
+@group(0) @binding(1) var<storage, read> row_lines: array<u32>;
+@group(0) @binding(2) var<storage, read> column_lines: array<u32>;
+@group(0) @binding(3) var<storage, read> a: array<F64>;
+@group(0) @binding(4) var<storage, read> b: array<F64>;
+@group(0) @binding(5) var<storage, read_write> result: array<F64>;
+fn load_a(row: u32, k: u32) -> F64 { return a[row * p.inner + k]; }
+fn load_b(k: u32, column: u32) -> F64 { return b[k * p.columns + column]; }
+fn store(row: u32, column: u32, value: F64) { result[row * p.columns + column] = value; }`), { plain: true }),
+    ]);
+    const [rowLines, columnLines] = [this.#words(rows), this.#words(columns)];
+    const uniforms = [this.#uniform(0, inner, 1, inner, rows), this.#uniform(0, 1, columns, inner, columns)];
+    this.#submit([
+      [lines, this.#bind(lines, [uniforms[0], a, rowLines]), this.#spread(rows)],
+      [lines, this.#bind(lines, [uniforms[1], b, columnLines]), this.#spread(columns)],
+    ]);
+    for (const { row, column, groups } of this.#tiles(rows, inner, columns)) {
+      const uniform = this.#uniform(rows, inner, columns, row, column, 0, 0, 0, 0, 0);
+      uniforms.push(uniform);
+      this.#submit([[product, this.#bind(product, [uniform, rowLines, columnLines, a, b, result]), groups]]);
+    }
+    [rowLines, columnLines, ...uniforms].forEach((x) => x.destroy());
+    return result;
+  }
+
+  /** Rows of the block that a workgroup of a product shader computes. */
+  get #tileRows() {
+    return this.device.limits.maxComputeInvocationsPerWorkgroup >= 256 ? 16 : 8;
+  }
+
+  /** Splits a product into dispatches that are short enough to be submitted at once. */
+  #tiles(rows, inner, columns) {
+    const across = Math.ceil(columns / TILE_COLUMNS);
+    const down = Math.ceil(rows / this.#tileRows);
+    // Elements that need a chain of fma take as long as there.
+    const limit = Math.max(1, Math.floor(WORK_PER_SUBMIT / (this.#tileRows * TILE_COLUMNS * inner)));
+    const width = Math.min(across, limit, MAX_GROUPS);
+    const height = width < across ? 1 : Math.min(down, Math.floor(limit / across), MAX_GROUPS);
+    const pieces = [];
+    for (let y = 0; y < down; y += height) {
+      for (let x = 0; x < across; x += width) {
+        const groups = [Math.min(width, across - x), Math.min(height, down - y)];
+        pieces.push({
+          row: y * this.#tileRows, column: x * TILE_COLUMNS, groups,
+          work: groups[0] * groups[1] * this.#tileRows * TILE_COLUMNS * inner,
+        });
+      }
+    }
+    return pieces;
+  }
+
+  async #multiplyDirectly(a, b, result, rows, inner, columns) {
     const pipeline = await this.pipeline(`
 struct Parameters { rows: u32, inner: u32, columns: u32, first: u32, last: u32 }
 @group(0) @binding(0) var<uniform> p: Parameters;
@@ -423,7 +568,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
       this.#submit([[pipeline, this.#bind(pipeline, [uniform, a, b, result]), [Math.ceil(columns / 8), Math.ceil(rows / 8)]]]);
       uniform.destroy();
     }
-    return result;
   }
 
   /** Sparse matrix in CSR form times vector x. */
@@ -455,98 +599,33 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) g
 
   /**
    * Solves a x = b by Gaussian elimination with partial pivoting. a is n x n,
-   * b is n x columns. Throws if a is exactly singular.
+   * b is n x columns. Throws if a is exactly singular. See f64_solve.js.
    */
   async solve(a, b, { columns = 1 } = {}) {
     const n = b.length / columns;
     check(Number.isInteger(n) && a.length === n * n, `a must be ${n} x ${n}, but has ${a.length} elements`);
+    const result = this.array(n * columns);
+    if (n === 0) return result;
     const width = n + columns;
-    const work = this.array(n * width); // [a | b]
-    const state = this.#buffer(new Uint32Array(4), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
-    const size = this.#uniform(n, width);
-    const header = `
-struct State { k: u32, pivot: u32, singular: u32 }
-@group(0) @binding(0) var<uniform> size: vec4<u32>; // n, width
-@group(0) @binding(1) var<storage, read_write> w: array<f64>;
-@group(0) @binding(2) var<storage, read_write> state: State;
-fn at(row: u32, column: u32) -> u32 { return row * size.y + column; }`;
-    const main = "fn main(@builtin(global_invocation_id) id: vec3<u32>)";
-    const codes = {
-      // Integer order of |x| equals its numeric order, with NaN on top.
-      pivot: `${header}
-@compute @workgroup_size(1)
-fn main() {
-  let k = state.k;
-  var best = bitcast<vec2<u32>>(abs(w[at(k, k)]));
-  state.pivot = k;
-  for (var i = k + 1u; i < size.x; i++) {
-    let v = bitcast<vec2<u32>>(abs(w[at(i, k)]));
-    if (f64i_lt64(best, v)) { best = v; state.pivot = i; }
-  }
-  if (all(best == vec2<u32>(0u))) { state.singular = 1u; }
-}`,
-      swap: `${header}
-@compute @workgroup_size(64)
-${main} {
-  let j = state.k + id.x;
-  if (j >= size.y || state.pivot == state.k) { return; }
-  let t = w[at(state.k, j)];
-  w[at(state.k, j)] = w[at(state.pivot, j)];
-  w[at(state.pivot, j)] = t;
-}`,
-      factor: `${header}
-@compute @workgroup_size(64)
-${main} {
-  let i = state.k + 1u + id.x;
-  if (i < size.x) { w[at(i, state.k)] /= w[at(state.k, state.k)]; }
-}`,
-      eliminate: `${header}
-@compute @workgroup_size(8, 8)
-${main} {
-  let i = state.k + 1u + id.y;
-  let j = state.k + 1u + id.x;
-  if (i >= size.x || j >= size.y) { return; }
-  w[at(i, j)] = fma(-w[at(i, state.k)], w[at(state.k, j)], w[at(i, j)]);
-}`,
-      advance: `${header}
-@compute @workgroup_size(1)
-fn main() { state.k += 1u; _ = size.x + arrayLength(&w); }`,
-      retreat: `${header}
-@compute @workgroup_size(1)
-fn main() { state.k -= 1u; _ = size.x + arrayLength(&w); }`,
-      divide: `${header}
-@compute @workgroup_size(64)
-${main} {
-  let j = size.x + id.x;
-  if (j < size.y) { w[at(state.k, j)] /= w[at(state.k, state.k)]; }
-}`,
-      substitute: `${header}
-@compute @workgroup_size(8, 8)
-${main} {
-  let j = size.x + id.x;
-  if (id.y >= state.k || j >= size.y) { return; }
-  w[at(id.y, j)] = fma(-w[at(id.y, state.k)], w[at(state.k, j)], w[at(id.y, j)]);
-}`,
+    const w = this.array(n * width);
+    const buffers = {
+      w, state: this.#words(2), candidates: this.#words(4 * Math.ceil(n / GROUP_ROWS)), pivots: this.#words(n),
     };
-    const kernels = {};
-    await Promise.all(Object.entries(codes).map(async ([name, code]) => {
-      const pipeline = await this.pipeline(code);
-      const group = this.#bind(pipeline, [size, work, state]);
-      kernels[name] = (...groups) => [pipeline, group, groups];
-    }));
-    await this.run(`
-@group(0) @binding(0) var<uniform> size: vec4<u32>;
-@group(0) @binding(1) var<storage, read> a: array<f64>;
-@group(0) @binding(2) var<storage, read> b: array<f64>;
-@group(0) @binding(3) var<storage, read_write> w: array<f64>;
-@compute @workgroup_size(8, 8)
-${main} {
-  let n = size.x;
-  if (id.y >= n || id.x >= size.y) { return; }
-  let i = id.y * size.y + id.x;
-  if (id.x < n) { w[i] = a[id.y * n + id.x]; } else { w[i] = b[id.y * (size.y - n) + id.x - n]; }
-}`, [size, a, b, work], [Math.ceil(width / 8), Math.ceil(n / 8)]);
+    const [rowLines, columnLines] = [this.#words(n), this.#words(width)];
+    const temporary = [...Object.values(buffers), rowLines, columnLines];
+    const uniform = (...values) => {
+      temporary.push(this.#uniform(...values));
+      return temporary.at(-1);
+    };
 
+    const pipelines = {};
+    const [lines, product] = await Promise.all([
+      this.pipeline(linesShader, { plain: true }),
+      this.pipeline(subtractProductShader(this.#tileRows), { plain: true }),
+      ...Object.entries(solveShaders).map(async ([name, { code }]) => { pipelines[name] = await this.pipeline(code); }),
+    ]);
+
+    // Collects dispatches, and submits them before they take too long.
     let steps = [];
     let cost = 0;
     const flush = () => {
@@ -554,37 +633,55 @@ ${main} {
       steps = [];
       cost = 0;
     };
-    const add = (amount, ...list) => {
-      steps.push(...list);
-      cost += amount;
-      if (cost > WORK_PER_SUBMIT || steps.length > 2000) flush();
+    const add = (work, ...step) => {
+      if (cost + work > WORK_PER_SUBMIT || steps.length >= 2000) flush();
+      steps.push(step);
+      cost += work;
     };
-    for (let k = 0; k < n; k++) {
-      const rows = n - k - 1;
-      add(rows * (rows + columns) + n * 8, kernels.pivot(1), kernels.swap(Math.ceil((width - k) / 64)),
-        ...(rows ? [kernels.factor(Math.ceil(rows / 64)),
-          kernels.eliminate(Math.ceil((rows + columns) / 8), Math.ceil(rows / 8))] : []),
-        ...(rows ? [kernels.advance(1)] : []));
+    /** w[rows, right...] -= w[rows, first...] * w[first..., right...], for the `inner` columns from first on. */
+    const subtractProduct = (row, rows, first, inner, right, columns) => {
+      const describe = (count, line, offset, lineStride, stride) => add(count * inner, lines,
+        this.#bind(lines, [uniform(offset, lineStride, stride, inner, count), w, line]), this.#spread(count));
+      describe(rows, rowLines, row * width + first, width, 1);
+      describe(columns, columnLines, first * width + right, 1, width);
+      for (const tile of this.#tiles(rows, inner, columns)) {
+        const parameters = uniform(rows, inner, columns, tile.row, tile.column, width, row, first, first, right);
+        add(tile.work, product, this.#bind(product, [parameters, rowLines, columnLines, w]), tile.groups);
+      }
+    };
+    const blocks = Array.from({ length: Math.ceil(n / BLOCK) }, (_, k) => {
+      const [first, end] = [k * BLOCK, Math.min(n, (k + 1) * BLOCK)];
+      const parameters = uniform(n, width, first, end);
+      const groups = {};
+      const run = (name, items, work) => {
+        const uses = ["w", ...solveShaders[name].uses];
+        groups[name] ??= this.#bind(pipelines[name],
+          [parameters, ...Object.entries(buffers).map(([key, buffer]) => (uses.includes(key) ? buffer : null))]);
+        add(items * work, pipelines[name], groups[name], this.#spread(Math.ceil(items / solveShaders[name].size)));
+      };
+      return { first, end, run };
+    });
+
+    const size = uniform(n, width);
+    await this.run(joinShader, [size, w, a, b], [Math.ceil(width / 8), Math.ceil(n / 8)]);
+    for (const { first, end, run } of blocks) {
+      run("search", n - first, 1);
+      for (let k = first; k < end; k++) {
+        run("pivot", 64, 4);
+        if (k + 1 < n) run("eliminate", n - k - 1, end - k);
+      }
+      run("follow", width - end, BLOCK * BLOCK / 2);
+      if (end < n) subtractProduct(end, n - end, first, end - first, end, width - end);
     }
-    for (let k = n - 1; k >= 0; k--) {
-      add(k * columns, kernels.divide(Math.ceil(columns / 64)),
-        ...(k ? [kernels.substitute(Math.ceil(columns / 8), Math.ceil(k / 8)), kernels.retreat(1)] : []));
+    for (const { first, end, run } of blocks.reverse()) {
+      run("substitute", columns, BLOCK * BLOCK / 2);
+      if (first > 0) subtractProduct(0, first, first, end - first, n, columns);
     }
     flush();
+    await this.run(resultShader, [size, w, result], [Math.ceil(columns / 8), Math.ceil(n / 8)]);
 
-    const result = this.array(n * columns);
-    await this.run(`
-@group(0) @binding(0) var<uniform> size: vec4<u32>;
-@group(0) @binding(1) var<storage, read> w: array<f64>;
-@group(0) @binding(2) var<storage, read_write> x: array<f64>;
-@compute @workgroup_size(8, 8)
-${main} {
-  let columns = size.y - size.x;
-  if (id.y < size.x && id.x < columns) { x[id.y * columns + id.x] = w[id.y * size.y + size.x + id.x]; }
-}`, [size, work, result], [Math.ceil(columns / 8), Math.ceil(n / 8)]);
-
-    const [, , singular] = new Uint32Array(await readBuffer(this.device, state, 16));
-    [work, state, size].forEach((x) => x.destroy());
+    const [, singular] = new Uint32Array(await readBuffer(this.device, buffers.state, 8));
+    temporary.forEach((x) => x.destroy());
     if (singular) {
       result.destroy();
       throw new Error("Matrix is singular");

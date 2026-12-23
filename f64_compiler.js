@@ -60,6 +60,14 @@ const prefixOf = (t) =>
 const f64TypeCode = (t) =>
   t.kind === "vec" ? `F64x${t.n}` : t.kind === "mat" ? `F64Mat${t.c}x${t.r}` : "F64";
 
+/**
+ * Library name of the vector or matrix type that array<t, n> is identical to in
+ * the output. Firefox rejects shaders that build the same array type under two
+ * names, such as F64x3 and array<F64, 3>.
+ */
+const arrayTypeCode = (t, n) =>
+  !(n >= 2 && n <= 4) ? null : t === F64 ? `F64x${n}` : t.kind === "vec" ? `F64Mat${n}x${t.n}` : null;
+
 const SCALARS = { f64: F64, F64, f32: F32, i32: I32, u32: U32, bool: BOOL, f16: scalar("f16") };
 const SHORT_ELEMENTS = { f: F32, h: SCALARS.f16, i: I32, u: U32, d: F64 };
 
@@ -421,6 +429,10 @@ class Compiler {
         }
       }
       code += this.expect(">");
+      if (text === "array" && isF64(element.type)) {
+        const n = count?.value ?? /^(\d+)[iu]$/.exec(count?.code)?.[1];
+        code = arrayTypeCode(element.type, Number(n)) ?? code;
+      }
       return { code, type: text === "bitcast" ? element.type : { kind: text, element: element.type, count: count?.value } };
     }
     // Textures and anything newer: copy, but remember the sampled type.
@@ -772,7 +784,8 @@ class Compiler {
       const first = nodes.find((n) => !isAbstract(n.type)) ?? nodes[0];
       const type = { kind: "array", element: first ? this.concrete(first.type) : UNKNOWN, count: nodes.length };
       if (!f64) return { pre, code: text + code, type };
-      return { pre, code: this.callText(text, nodes.map((n) => this.materialize(n, f64.type, token))), type };
+      const name = arrayTypeCode(f64.type, nodes.length) ?? `array<${f64TypeCode(f64.type)}, ${nodes.length}>`;
+      return { pre, code: this.callText(name, nodes.map((n) => this.materialize(n, f64.type, token))), type };
     }
     const m = /(\d)(?:x(\d))?$/.exec(text);
     const shape = (e) => (m[2] ? mat(+m[1], +m[2], e) : vec(+m[1], e));

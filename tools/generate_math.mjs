@@ -61,10 +61,11 @@ const vec = (x, n) => `vec${n}<u32>(${Array.from({ length: n }, (_, i) => word(x
 const out = [];
 
 /**
- * Emits fn f64i_poly_<name>(x). x has 64 fraction bits, the result `bits`.
- * variable: "unsigned" for x in [0, 1), "signed" for two's complement x.
+ * Fixed-point coefficients of f, and the Horner step to use with them. x has 64
+ * fraction bits, the result `bits`. variable: "unsigned" for x in [0, 1),
+ * "signed" for two's complement x.
  */
-function polynomial(name, formula, f, lo, hi, degree, bits, variable = "unsigned") {
+function fit(name, f, lo, hi, degree, bits, variable) {
   const coefficients = interpolate(f, lo, hi, degree);
   // Every multiplication truncates, losing about one unit on average.
   const fixed = coefficients.map((c, i) => roundTo(c, bits) + (i < degree ? 1n : 0n));
@@ -82,7 +83,9 @@ function polynomial(name, formula, f, lo, hi, degree, bits, variable = "unsigned
     for (let k = degree - 1; k >= 0; k--) {
       q = ((q * x) >> 64n) + fixed[k];
       if (q < min) min = q;
-      if (q > max) max = q;
+      // Nothing interprets the final value as signed.
+      if (k > 0 && q > max) max = q;
+      if (q >= 1n << 64n) throw new Error(`${name}: the result does not fit with ${bits} fraction bits`);
     }
     const target = f(x << shift);
     let ideal = 0n;
@@ -100,12 +103,34 @@ function polynomial(name, formula, f, lo, hi, degree, bits, variable = "unsigned
   console.log(`${name.padEnd(12)} degree ${String(degree).padStart(2)}  error < 2^${accuracy} (truncation 2^${hp.bitLength(method) - P})  range ${(Number(min) / 2 ** bits).toFixed(3)}..${(Number(max) / 2 ** bits).toFixed(3)}  ${signed ? "signed" : "unsigned"}`);
 
   const step = variable === "signed" ? "f64i_horner_ss" : signed ? "f64i_horner_su" : "f64i_horner_uu";
-  out.push(`// ${formula}`);
-  out.push(`// ${bits} fraction bits, error < 2^${accuracy}`);
-  out.push(`fn f64i_poly_${name}(x: vec2<u32>) -> vec2<u32> {`);
-  out.push(`  var q = ${vec(fixed[degree], 2)};`);
-  for (let k = degree - 1; k >= 0; k--) out.push(`  q = ${step}(q, x, ${vec(fixed[k], 2)});`);
+  return { step, accuracy, coefficients: fixed.map((c) => vec(c, 2)) };
+}
+
+function emitPolynomial(name, comments, parameters, step, coefficients) {
+  const [first, ...rest] = [...coefficients].reverse();
+  out.push(...comments.map((c) => `// ${c}`));
+  out.push(`fn f64i_poly_${name}(${parameters}) -> vec2<u32> {`);
+  out.push(`  var q = ${first};`);
+  for (const c of rest) out.push(`  q = ${step}(q, x, ${c});`);
   out.push("  return q;", "}", "");
+}
+
+/** Emits fn f64i_poly_<name>(x) for f on [lo, hi]. */
+function polynomial(name, formula, f, lo, hi, degree, bits, variable = "unsigned") {
+  const { step, accuracy, coefficients } = fit(name, f, lo, hi, degree, bits, variable);
+  emitPolynomial(name, [formula, `${bits} fraction bits, error < 2^${accuracy}`], "x: vec2<u32>", step, coefficients);
+}
+
+/**
+ * Emits fn f64i_poly_<name>(x, <flag>) for f, or for g if the flag is set. Only
+ * the coefficients differ, so neighbouring invocations stay together.
+ */
+function polynomialPair(name, formula, flag, f, g, lo, hi, degree, bits) {
+  const [a, b] = [f, g].map((h, i) => fit(`${name}[${i}]`, h, lo, hi, degree, bits, "unsigned"));
+  if (a.step !== b.step) throw new Error(`${name}: different signedness`);
+  emitPolynomial(name, [formula, `${bits} fraction bits, error < 2^${Math.max(a.accuracy, b.accuracy)}`],
+    `x: vec2<u32>, ${flag}: bool`, a.step,
+    a.coefficients.map((c, i) => `select(${c}, ${b.coefficients[i]}, ${flag})`));
 }
 
 // ---------------------------------------------------------------------------
@@ -193,13 +218,12 @@ polynomial("log2", "(log2(e) - log2(1 + x) / x) / x on [-2^-7, 2^-7]",
   -(ONE >> 7n), ONE >> 7n, 7, 63, "signed");
 
 const QUARTER_PI_SQUARED = mul(PI / 4n, PI / 4n, P) + (ONE >> 20n);
-polynomial("sin", "(1 - sin(r) / r) / x with x = r^2, on [0, (pi/4)^2]", away((u) => {
-  const r = root(u);
-  return div(ONE - div(hp.sincos(r, P)[0], r, P), u, P);
-}), 0n, QUARTER_PI_SQUARED, 7, 64);
-
-polynomial("cos", "(cos(r) - 1 + x / 2) / x^2 with x = r^2, on [0, (pi/4)^2]", away((u) =>
-  div(div(hp.sincos(root(u), P)[1] - ONE + u / 2n, u, P), u, P)), 0n, QUARTER_PI_SQUARED, 6, 64);
+polynomialPair("sincos", "(1 - sin(r) / r) / x or (1 - cos(r)) / x with x = r^2, on [0, (pi/4)^2]", "cosine",
+  away((u) => {
+    const r = root(u);
+    return div(ONE - div(hp.sincos(r, P)[0], r, P), u, P);
+  }),
+  away((u) => div(ONE - hp.sincos(root(u), P)[1], u, P)), 0n, QUARTER_PI_SQUARED, 7, 64);
 
 polynomial("atan", "(1 - atan(z) / z) / x with x = z^2, on [0, 0.0041]", away((u) => {
   const z = root(u);

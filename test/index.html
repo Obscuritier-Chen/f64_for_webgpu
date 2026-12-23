@@ -22,5 +22,14 @@
   <thead><tr><th>Operation</th><th>Inputs</th><th>Failures</th><th>Largest error</th><th></th></tr></thead>
   <tbody></tbody>
 </table>
+<script>
+  // Reports modules that cannot be loaded or parsed; test.js handles its own errors.
+  addEventListener("error", async ({ message, target }) => {
+    const error = message ?? `Cannot load ${target.src} or one of its imports`;
+    document.querySelector("#status").textContent = error;
+    const id = new URLSearchParams(location.search).get("report");
+    if (id) await fetch(`/report?id=${id}`, { method: "POST", body: JSON.stringify({ report: { passed: false, error } }) });
+  }, true);
+</script>
 <script type="module" src="test.js"></script>
 </html>

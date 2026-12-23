@@ -256,30 +256,17 @@ fn f64i_poly_log2(x: vec2<u32>) -> vec2<u32> {
   return q;
 }
 
-// (1 - sin(r) / r) / x with x = r^2, on [0, (pi/4)^2]
+// (1 - sin(r) / r) / x or (1 - cos(r)) / x with x = r^2, on [0, (pi/4)^2]
 // 64 fraction bits, error < 2^-62
-fn f64i_poly_sin(x: vec2<u32>) -> vec2<u32> {
-  var q = vec2<u32>(0xFFFF36DFu, 0xFFFFFFFFu);
-  q = f64i_horner_su(q, x, vec2<u32>(0x00D73E2Bu, 0x00000000u));
-  q = f64i_horner_su(q, x, vec2<u32>(0x4F6DD026u, 0xFFFFFFFFu));
-  q = f64i_horner_su(q, x, vec2<u32>(0x99159F9Eu, 0x0000006Bu));
-  q = f64i_horner_su(q, x, vec2<u32>(0x38B5527Bu, 0xFFFFD1C4u));
-  q = f64i_horner_su(q, x, vec2<u32>(0x0D00D00Du, 0x000D00D0u));
-  q = f64i_horner_su(q, x, vec2<u32>(0xDDDDDDDFu, 0xFDDDDDDDu));
-  q = f64i_horner_su(q, x, vec2<u32>(0xAAAAAAACu, 0x2AAAAAAAu));
-  return q;
-}
-
-// (cos(r) - 1 + x / 2) / x^2 with x = r^2, on [0, (pi/4)^2]
-// 64 fraction bits, error < 2^-62
-fn f64i_poly_cos(x: vec2<u32>) -> vec2<u32> {
-  var q = vec2<u32>(0x000D5BC3u, 0x00000000u);
-  q = f64i_horner_su(q, x, vec2<u32>(0xF3635A31u, 0xFFFFFFFFu));
-  q = f64i_horner_su(q, x, vec2<u32>(0xF76C6F5Eu, 0x00000008u));
-  q = f64i_horner_su(q, x, vec2<u32>(0x6C1223B6u, 0xFFFFFB60u));
-  q = f64i_horner_su(q, x, vec2<u32>(0x01A019D2u, 0x0001A01Au));
-  q = f64i_horner_su(q, x, vec2<u32>(0xA4FA4FA8u, 0xFFA4FA4Fu));
-  q = f64i_horner_su(q, x, vec2<u32>(0xAAAAAAACu, 0x0AAAAAAAu));
+fn f64i_poly_sincos(x: vec2<u32>, cosine: bool) -> vec2<u32> {
+  var q = select(vec2<u32>(0xFFFF36DFu, 0xFFFFFFFFu), vec2<u32>(0xFFF2A7B0u, 0xFFFFFFFFu), cosine);
+  q = f64i_horner_su(q, x, select(vec2<u32>(0x00D73E2Bu, 0x00000000u), vec2<u32>(0x0C9C9EA4u, 0x00000000u), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0x4F6DD026u, 0xFFFFFFFFu), vec2<u32>(0x08939677u, 0xFFFFFFF7u), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0x99159F9Eu, 0x0000006Bu), vec2<u32>(0x93EDD9FCu, 0x0000049Fu), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0x38B5527Bu, 0xFFFFD1C4u), vec2<u32>(0xFE5FE6A7u, 0xFFFE5FE5u), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0x0D00D00Du, 0x000D00D0u), vec2<u32>(0x5B05B04Fu, 0x005B05B0u), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0xDDDDDDDFu, 0xFDDDDDDDu), vec2<u32>(0x55555557u, 0xF5555555u), cosine));
+  q = f64i_horner_su(q, x, select(vec2<u32>(0xAAAAAAACu, 0x2AAAAAAAu), vec2<u32>(0x00000001u, 0x80000000u), cosine));
   return q;
 }
 
@@ -763,18 +750,15 @@ fn f64i_ext_ln_1p(x: F64iExt) -> F64iExt {
   return f64i_ext_ln(f64i_ext_add(F64I_EXT_ONE, x));
 }
 
-// sin(r) and cos(r) for 0 <= r <= pi/4.
-fn f64i_ext_sin(r: F64iExt) -> F64iExt {
+// sin(r) or cos(r) for 0 <= r <= pi/4.
+fn f64i_ext_sin_or_cos(r: F64iExt, cosine: bool) -> F64iExt {
   let q = f64i_ext_to_q64(r);
   let u = f64i_mulhi64(q, q);
-  return f64i_ext_mul(r, f64i_ext_one_minus(f64i_mulhi64(u, f64i_poly_sin(u))));
-}
-
-fn f64i_ext_cos(r: F64iExt) -> F64iExt {
-  let q = f64i_ext_to_q64(r);
-  let u = f64i_mulhi64(q, q);
-  let v = f64i_mulhi64(f64i_mulhi64(u, u), f64i_poly_cos(u));
-  return f64i_ext_one_minus(f64i_sub64(vec2<u32>((u.x >> 1u) | (u.y << 31u), u.y >> 1u), v));
+  let v = f64i_ext_one_minus(f64i_mulhi64(u, f64i_poly_sincos(u, cosine)));
+  if (cosine) {
+    return v;
+  }
+  return f64i_ext_mul(r, v);
 }
 
 struct F64iReduced {
@@ -890,12 +874,11 @@ fn f64i_sin_pi(a: F64) -> F64iExt {
   if (f64_gt(t, half)) {
     t = f64_sub(F64_ONE, t);
   }
-  var s: F64iExt;
-  if (f64_gt(t, vec2<u32>(0u, 0x3FD00000u))) {
-    s = f64i_ext_cos(f64i_ext_mul(F64I_EXT_PI, f64i_ext_from0(f64_sub(half, t))));
-  } else {
-    s = f64i_ext_sin(f64i_ext_mul(F64I_EXT_PI, f64i_ext_from0(t)));
+  let cosine = f64_gt(t, vec2<u32>(0u, 0x3FD00000u));
+  if (cosine) {
+    t = f64_sub(half, t);
   }
+  let s = f64i_ext_sin_or_cos(f64i_ext_mul(F64I_EXT_PI, f64i_ext_from0(t)), cosine);
   return F64iExt(s.sig, s.exp, sign);
 }
 
@@ -1221,9 +1204,9 @@ fn f64_sincos(a: F64) -> F64SinCos {
   }
   let red = f64i_reduce(a);
   let r = f64i_ext_abs(red.r);
-  var s = f64i_ext_sin(r);
+  var s = f64i_ext_sin_or_cos(r, false);
   s.sign = red.r.sign;
-  var c = f64i_ext_cos(r);
+  var c = f64i_ext_sin_or_cos(r, true);
   if ((red.quadrant & 1u) != 0u) {
     let t = s;
     s = c;
@@ -1236,14 +1219,9 @@ fn f64_sincos(a: F64) -> F64SinCos {
 }
 
 fn f64i_sin_quadrant(red: F64iReduced, quadrant: u32) -> F64iExt {
-  let r = f64i_ext_abs(red.r);
-  var s: F64iExt;
-  if ((quadrant & 1u) != 0u) {
-    s = f64i_ext_cos(r);
-  } else {
-    s = f64i_ext_sin(r);
-    s.sign = red.r.sign;
-  }
+  let cosine = (quadrant & 1u) != 0u;
+  var s = f64i_ext_sin_or_cos(f64i_ext_abs(red.r), cosine);
+  s.sign = select(red.r.sign, 0u, cosine);
   s.sign ^= (quadrant & 2u) << 30u;
   return s;
 }
@@ -1281,8 +1259,8 @@ fn f64_tan(a: F64) -> F64 {
   }
   let red = f64i_reduce(a);
   let r = f64i_ext_abs(red.r);
-  let s = f64i_ext_sin(r);
-  let c = f64i_ext_cos(r);
+  let s = f64i_ext_sin_or_cos(r, false);
+  let c = f64i_ext_sin_or_cos(r, true);
   let odd = (red.quadrant & 1u) != 0u;
   var t: F64iExt;
   if (odd) {

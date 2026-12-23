@@ -16,6 +16,8 @@ const out = [`// f64_linalg.wgsl - vectors and matrices of F64.
 // F64x3(x, y, z) builds one. Matrices are arrays of columns like in WGSL:
 // F64Mat2x3 has 2 columns of 3 rows, and m[c][r] is one element. Everything is
 // tightly packed, so a Float64Array maps onto array<F64x3> without padding.
+// Do write F64x3, not array<F64, 3>: Firefox rejects shaders that build the same
+// array type under two names.
 //
 // Dot products are fma chains: one rounding per term, exact last product.
 //

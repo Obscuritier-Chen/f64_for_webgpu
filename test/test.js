@@ -8,6 +8,9 @@
 //   op=A,B     run only these operations
 //   part=I/N   run every N-th operation, starting at I (to split a run)
 //   power=low-power | high-performance   adapter preference
+//   level=compatibility   test on the reduced limits of older GPUs
+//   report=ID  send { running: name } before each operation, and { report } at the
+//              end, to the server
 
 import { createRandom, fillInputs, fromBits, operations, roundExact, toBits } from "./cases.js";
 import { createMathGenerators, mathOperations } from "./math_cases.js";
@@ -20,6 +23,13 @@ const params = new URLSearchParams(location.search);
 const rounds = Number(params.get("rounds") ?? 4);
 const seed = Number(params.get("seed") ?? 1);
 const powerPreference = params.get("power") ?? undefined;
+const featureLevel = params.get("level") ?? undefined;
+
+/** For run.mjs; does nothing on a page that was opened by hand. */
+async function send(message) {
+  if (!params.has("report")) return;
+  await fetch(`/report?id=${params.get("report")}`, { method: "POST", body: JSON.stringify(message) });
+}
 
 const status = document.querySelector("#status");
 const tbody = document.querySelector("tbody");
@@ -38,11 +48,14 @@ function ulpError(actual, [n, e], floor) {
 
 async function createDevice() {
   if (!navigator.gpu) throw new Error("WebGPU is not available in this browser");
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference });
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference, featureLevel });
   if (!adapter) throw new Error("No WebGPU adapter");
   const { vendor, architecture, description } = adapter.info;
   const device = await adapter.requestDevice();
-  return { device, name: [vendor, architecture, description].filter(Boolean).join(" ") };
+  const [browser] = navigator.userAgent.match(/(Firefox|Edg|Chrome|Version)\/\d+/g)?.reverse() ?? ["unknown browser"];
+  const gpu = [vendor, architecture, description].filter(Boolean).join(" ") || "GPU not disclosed";
+  const limits = device.limits.maxComputeInvocationsPerWorkgroup < 256 ? ", compatibility limits" : "";
+  return { device, name: `${gpu} (${browser.replace("Version", "Safari").replace("Edg/", "Edge/")}${limits})` };
 }
 
 async function createKernel(device, library, op) {
@@ -118,6 +131,7 @@ async function run() {
   const selected = all.filter((op, i) => (only ? only.includes(op.name) : i % parts === part));
   for (const op of selected) {
     status.textContent = `Running ${op.name}...`;
+    await send({ running: op.name });
     const random = createRandom(seed);
     if (op.run) {
       const result = { name: op.name, count: 0, failures: 0, samples: [] };
@@ -158,7 +172,9 @@ async function run() {
       pass.end();
       encoder.copyBufferToBuffer(output, 0, readback, 0, bytes);
       device.queue.submit([encoder.finish()]);
+      const nudge = setInterval(() => device.queue.submit([]), 1); // see f64_compute.js
       await readback.mapAsync(GPUMapMode.READ);
+      clearInterval(nudge);
       const actual = new BigUint64Array(readback.getMappedRange());
 
       const [a, b, c] = arrays;
@@ -200,11 +216,12 @@ async function run() {
   status.textContent = (report.passed ? "All passed" : "FAILED") +
     (uncaptured.length ? `\n${uncaptured.join("\n")}` : "");
   status.className = report.passed ? "pass" : "fail";
-  window.testReport = report;
+  return report;
 }
 
-run().catch((e) => {
+const report = await run().catch((e) => {
   status.textContent = String(e.message ?? e);
   status.className = "fail";
-  window.testReport = { passed: false, error: String(e.message ?? e) };
+  return { passed: false, error: String(e.message ?? e) };
 });
+await send({ report });

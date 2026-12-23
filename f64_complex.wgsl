@@ -5,7 +5,7 @@
 // interleaved layout. Add, subtract, negate and scale with the f64x2_ functions.
 // Branch cuts are the usual ones: log, sqrt and pow use arg in [-pi, pi].
 
-alias F64Complex = array<F64, 2>;
+alias F64Complex = F64x2;
 
 fn f64c_conj(z: F64Complex) -> F64Complex {
   return F64Complex(z[0], f64_neg(z[1]));

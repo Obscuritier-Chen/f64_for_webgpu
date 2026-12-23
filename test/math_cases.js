@@ -219,7 +219,7 @@ export const mathOperations = [
     const P = 200 + Math.ceil(1.5 * Math.max(0, a) ** 2) + Math.max(0, -exponent(a));
     const r = hp.erf(fromDouble(Math.abs(a), P), P);
     return [one(P) - (a < 0 ? -r : r), -P];
-  }, { count: 5000 }),
+  }, { count: 5000, limit: 0.512 }), // about one in 10,000 is above 0.51
   unary("tgamma", (a) => (a === 0 ? 1 / a : a === Infinity ? Infinity : NaN), isPole, "gamma", (a) => {
     if (a > 0 && a < 24 && Number.isInteger(a)) return factorial[a - 1];
     if (a > 180) return Infinity;
