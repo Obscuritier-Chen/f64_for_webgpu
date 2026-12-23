@@ -1,0 +1,16 @@
+{
+  "name": "f64-for-webgpu",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./f64.js",
+    "./compute": "./f64_compute.js",
+    "./*.wgsl": "./*.wgsl"
+  },
+  "scripts": {
+    "test": "node test/run.mjs",
+    "serve": "node test/server.mjs",
+    "generate": "node tools/generate_math.mjs && node tools/generate_linalg.mjs"
+  }
+}
