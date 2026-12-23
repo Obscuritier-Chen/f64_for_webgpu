@@ -2,6 +2,7 @@
   "name": "f64-for-webgpu",
   "version": "0.2.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": "./f64.js",

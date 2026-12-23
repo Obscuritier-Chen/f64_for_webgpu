@@ -124,3 +124,7 @@ npm test -- --gpu=software
 算术与 CPU 逐位比较；数学函数与 [tools/hp.js](tools/hp.js) 用 BigInt 算出的高精度值比较。
 
 `f64_math.wgsl` 中标记的部分和整个 `f64_linalg.wgsl` 由脚本生成，修改 `tools/` 后运行 `npm run generate`。
+
+## 许可证
+
+[MIT](LICENSE)
